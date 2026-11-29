@@ -4,8 +4,8 @@
   "id": "time",
   "name": "时钟",
   "icon": "ui/icon.svg",
-  "version": "1.0.23",
-  "description": "时钟、闹钟、悬浮钟和番茄钟",
+  "version": "1.1.0",
+  "description": "时钟、闹钟、抗锯齿悬浮钟、番茄钟与快捷倒计时",
   "author": "SideWeave",
   "type": "native",
   "publisher": "sideweave",
@@ -19,6 +19,7 @@
     "window.create",
     "window.manage",
     "event.publish",
+    "notification.system",
     "notification.desktop",
     "notification.sidebar"
   ],
@@ -26,12 +27,12 @@
     "entry": "ui/index.html",
     "kind": "vue",
     "assetRoot": "ui",
-    "initialWidth": 760,
-    "initialHeight": 820
+    "initialWidth": 820,
+    "initialHeight": 760
   },
   "hoverPreview": {
-    "width": 280,
-    "height": 180,
+    "width": 292,
+    "height": 200,
     "dataMethod": "get_preview"
   }
 }

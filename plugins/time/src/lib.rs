@@ -1,173 +1,40 @@
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+
+use chrono::{Datelike, Local};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use sideweave_plugin_api::{
     ErrorCode, PluginError, PluginEvent, PluginManifest, PluginRequest, PluginRequestKind,
     PluginResponse, PluginRuntime, PluginTrust, PluginUi, PluginUiKind, API_VERSION,
     MANIFEST_VERSION,
 };
 use sideweave_plugin_sdk::{
-    success_response, DesktopNotificationKind, DesktopNotificationOptions, HostServices,
-    Plugin, PluginContext, WindowEvent, WindowEventHandler, WindowSpec,
+    success_response, DesktopNotificationKind, DesktopNotificationOptions, HostServices, Plugin,
+    PluginContext, WindowEvent, WindowEventHandler, WindowSpec,
 };
-use chrono::{
-    DateTime, Datelike, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Timelike,
-};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
+mod model;
+mod scheduler;
+
+#[cfg(windows)]
+mod clock_menu;
 #[cfg(windows)]
 mod native_clock;
 
-const PLUGIN_ID: &str = "time";
-const STATE_KEY: &str = "state";
-const CLOCK_WINDOW: &str = "clock";
-const ALARM_WARNING_SECS: i64 = 5 * 60;
-const DEFAULT_NOTIFICATION_DURATION_SECS: u32 = 12;
-const MIN_NOTIFICATION_DURATION_SECS: u32 = 3;
-const MAX_NOTIFICATION_DURATION_SECS: u32 = 60;
-const MAX_ALARM_INTERVAL_MINUTES: u32 = 10_080;
-const DEFAULT_INTERVAL_MESSAGE: &str = "时间到了，休息一下吧。";
+use model::{
+    alarm_from_input, chinese_weekday, clock_size, format_remaining_cn, validate_alarm, AlarmInput,
+    ClockStyle, NotificationMethod, TimeSnapshot, CLOCK_WINDOW, MAX_NOTIFICATION_DURATION_SECS,
+    MIN_NOTIFICATION_DURATION_SECS, PLUGIN_ID,
+};
+use scheduler::{notify_with_settings, TimeEngine};
 
 sideweave_plugin_sdk::export_plugin_dylib!(TimePlugin);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Alarm {
-    pub id: String,
-    pub label: String,
-    pub rule: AlarmRule,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AlarmRule {
-    Time {
-        hour: u8,
-        minute: u8,
-        weekdays: Vec<u8>,
-    },
-    Interval {
-        interval_minutes: u32,
-        next_fire_at_secs: i64,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ClockStyle {
-    pub background_opacity: f64,
-    pub content_opacity: f64,
-    pub scale: f64,
-    pub color: String,
-    pub pos_x: Option<i32>,
-    pub pos_y: Option<i32>,
-    pub clock_visible: bool,
-    pub skin: String,
-    pub mini_time_format: String,
-    pub mini_layout: String,
-    pub font_weight: u16,
-    pub pomo_work_min: u32,
-    pub pomo_break_min: u32,
-    pub pinned: bool,
-}
-
-impl Default for ClockStyle {
-    fn default() -> Self {
-        Self {
-            background_opacity: 0.85,
-            content_opacity: 1.0,
-            scale: 1.0,
-            color: "accent".into(),
-            pos_x: None,
-            pos_y: None,
-            clock_visible: false,
-            skin: "mini".into(),
-            mini_time_format: "hm".into(),
-            mini_layout: "horizontal".into(),
-            font_weight: 500,
-            pomo_work_min: 25,
-            pomo_break_min: 5,
-            pinned: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AlarmInput {
-    pub label: String,
-    pub rule: AlarmRule,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum NotificationMethod {
-    Native,
-    Desktop,
-    Sidebar,
-}
-
-impl Default for NotificationMethod {
-    fn default() -> Self {
-        Self::Sidebar
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct NextAlarm {
-    pub alarm_id: String,
-    pub at_secs: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TimeSnapshot {
-    pub now_local: String,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
-    pub weekday: u8,
-    pub alarms: Vec<Alarm>,
-    pub next: Option<NextAlarm>,
-    pub notification_method: NotificationMethod,
-    pub notification_duration_secs: u32,
-    pub alarm_clock_flash_enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct TimeState {
-    alarms: Vec<Alarm>,
-    clock_style: ClockStyle,
-    notification_method: NotificationMethod,
-    notification_duration_secs: u32,
-    alarm_clock_flash_enabled: bool,
-}
-
-impl Default for TimeState {
-    fn default() -> Self {
-        Self {
-            alarms: Vec::new(),
-            clock_style: ClockStyle::default(),
-            notification_method: NotificationMethod::default(),
-            notification_duration_secs: DEFAULT_NOTIFICATION_DURATION_SECS,
-            alarm_clock_flash_enabled: true,
-        }
-    }
-}
-
 pub struct TimePlugin {
     manifest: PluginManifest,
-    stop: Arc<AtomicBool>,
-    ticker: Option<JoinHandle<()>>,
-    state_lock: Arc<Mutex<()>>,
-    alarms: Arc<Mutex<Vec<Alarm>>>,
-    last_fired: Arc<Mutex<HashMap<String, String>>>,
+    engine: Arc<TimeEngine>,
+    dispatcher: Arc<WindowDispatcher>,
 }
 
 impl Default for TimePlugin {
@@ -186,7 +53,7 @@ impl TimePlugin {
                 name: "时钟".into(),
                 icon: "ui/icon.svg".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
-                description: "时钟、闹钟、悬浮钟和番茄钟".into(),
+                description: "时钟、闹钟、抗锯齿悬浮钟、番茄钟与快捷倒计时".into(),
                 author: "SideWeave".into(),
                 runtime: PluginRuntime::DynamicLibrary,
                 backend: Some("plugin.dll".into()),
@@ -204,141 +71,121 @@ impl TimePlugin {
                     entry: "ui/index.html".into(),
                     kind: Some(PluginUiKind::Html),
                     asset_root: "ui".into(),
-                    initial_width: Some(760),
-                    initial_height: Some(820),
+                    initial_width: Some(820),
+                    initial_height: Some(760),
                     ..Default::default()
                 }),
                 hover_preview: Some(sideweave_plugin_api::PluginHoverPreview {
-                    width: Some(280),
-                    height: Some(180),
+                    width: Some(292),
+                    height: Some(200),
                     data_method: Some("get_preview".into()),
                     entry: None,
                 }),
                 auto_start: true,
                 minimum_host_version: None,
             },
-            stop: Arc::new(AtomicBool::new(true)),
-            ticker: None,
-            state_lock: Arc::new(Mutex::new(())),
-            alarms: Arc::new(Mutex::new(Vec::new())),
-            last_fired: Arc::new(Mutex::new(HashMap::new())),
+            engine: Arc::new(TimeEngine::new()),
+            dispatcher: Arc::new(WindowDispatcher::new()),
         }
     }
 
     fn activate(&mut self, context: &PluginContext) -> Result<(), String> {
-        self.stop_ticker();
-        self.stop.store(false, Ordering::SeqCst);
-        let state = load(context);
-        if let Ok(mut alarms) = self.alarms.lock() {
-            *alarms = state.alarms;
+        self.dispatcher.stop();
+        self.engine.stop();
+        let state = self
+            .engine
+            .load_from_storage(context.services(), context.plugin_id());
+        self.dispatcher.start(
+            context.services_arc(),
+            context.plugin_id().clone(),
+            Arc::clone(&self.engine),
+        );
+        if state.clock_style.clock_visible {
+            // Dispatch window creation asynchronously OFF the dylib `Invocation::lock`
+            // so `WindowEvent::NativeHandleAvailable` / `Resized` can never deadlock!
+            self.dispatcher.send(WindowCmd::Create {
+                style: state.clock_style.clone(),
+            });
         }
-        restore_clock(context, &self.state_lock)?;
-        let services = context.services_arc();
-        let plugin_id = context.plugin_id().clone();
-        let stop = Arc::clone(&self.stop);
-        let state_lock = Arc::clone(&self.state_lock);
-        let alarms = Arc::clone(&self.alarms);
-        let last_fired = Arc::clone(&self.last_fired);
-        self.ticker = Some(thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                tick(
-                    &services,
-                    &plugin_id,
-                    &state_lock,
-                    &alarms,
-                    &last_fired,
-                );
-                thread::sleep(Duration::from_secs(1));
-            }
-        }));
+        self.engine
+            .start(context.services_arc(), context.plugin_id().clone());
         Ok(())
-    }
-
-    fn stop_ticker(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(ticker) = self.ticker.take() {
-            let _ = ticker.join();
-        }
-    }
-
-    fn replace_alarm_cache(&self, alarms: &[Alarm]) {
-        if let Ok(mut cached) = self.alarms.lock() {
-            *cached = alarms.to_vec();
-        }
     }
 
     fn call(&self, request: &PluginRequest, context: &PluginContext) -> Result<Value, String> {
         match request.method.as_deref() {
-            Some("get_preview") => {
-                let now = Local::now();
-                let state = load(context);
-                let enabled_alarms = state.alarms.iter().filter(|a| a.enabled).count();
-                Ok(json!({
-                    "title": "时钟与闹钟",
-                    "status": "online",
-                    "statusText": now.format("%H:%M:%S").to_string(),
-                    "subtitle": now.format("%Y年%m月%d日").to_string(),
-                    "metrics": [
-                        { "label": "活跃闹钟", "value": format!("{} 个", enabled_alarms) },
-                        { "label": "当前星期", "value": now.format("%A").to_string() }
-                    ],
-                    "actions": [
-                        { "id": "open", "label": "打开面板", "primary": true }
-                    ]
-                }))
-            }
-            Some("list_alarms") => Ok(json!(load(context).alarms)),
+            Some("get_preview") => Ok(build_hover_preview(&self.engine.snapshot())),
+            Some("list_alarms") => Ok(json!(self.engine.snapshot().alarms)),
+            Some("snapshot") => Ok(json!(self.engine.snapshot())),
             Some("add_alarm") => {
                 let input: AlarmInput = parse(&request.payload, "alarm")?;
-                validate(&input)?;
+                validate_alarm(&input)?;
                 let alarm = alarm_from_input(uuid::Uuid::new_v4().to_string(), input);
-                let _guard = self.state_lock.lock().unwrap();
-                let mut state = load(context);
-                state.alarms.push(alarm.clone());
-                save(context, &state)?;
-                self.replace_alarm_cache(&state.alarms);
-                emit_clock_snapshot(context);
+                let (persisted, snap) = {
+                    let mut guard = self.engine.inner.lock().unwrap();
+                    guard.persisted.alarms.push(alarm.clone());
+                    (
+                        guard.persisted.clone(),
+                        guard.build_snapshot(Local::now()),
+                    )
+                };
+                TimeEngine::persist_state(context.services(), context.plugin_id(), &persisted)?;
+                self.engine.notify_wake();
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
                 Ok(json!(alarm))
             }
             Some("update_alarm") => {
                 let id = string_field(&request.payload, "id")?;
                 let input: AlarmInput = parse(&request.payload, "alarm")?;
-                validate(&input)?;
-                let _guard = self.state_lock.lock().unwrap();
-                let mut state = load(context);
-                let alarm = state
-                    .alarms
-                    .iter_mut()
-                    .find(|alarm| alarm.id == id)
-                    .ok_or_else(|| "闹钟不存在".to_string())?;
-                *alarm = alarm_from_input(id, input);
-                let result = alarm.clone();
-                save(context, &state)?;
-                self.replace_alarm_cache(&state.alarms);
-                emit_clock_snapshot(context);
+                validate_alarm(&input)?;
+                let (result, persisted, snap) = {
+                    let mut guard = self.engine.inner.lock().unwrap();
+                    let alarm = guard
+                        .persisted
+                        .alarms
+                        .iter_mut()
+                        .find(|a| a.id == id)
+                        .ok_or_else(|| "闹钟不存在".to_string())?;
+                    *alarm = alarm_from_input(id, input);
+                    let res = alarm.clone();
+                    (
+                        res,
+                        guard.persisted.clone(),
+                        guard.build_snapshot(Local::now()),
+                    )
+                };
+                TimeEngine::persist_state(context.services(), context.plugin_id(), &persisted)?;
+                self.engine.notify_wake();
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
                 Ok(json!(result))
             }
             Some("remove_alarm") => {
                 let id = string_field(&request.payload, "id")?;
-                let _guard = self.state_lock.lock().unwrap();
-                let mut state = load(context);
-                let before = state.alarms.len();
-                state.alarms.retain(|alarm| alarm.id != id);
-                if state.alarms.len() == before {
-                    return Err("闹钟不存在".into());
-                }
-                save(context, &state)?;
-                self.replace_alarm_cache(&state.alarms);
-                emit_clock_snapshot(context);
+                let (persisted, snap) = {
+                    let mut guard = self.engine.inner.lock().unwrap();
+                    let before = guard.persisted.alarms.len();
+                    guard.persisted.alarms.retain(|a| a.id != id);
+                    if guard.persisted.alarms.len() == before {
+                        return Err("闹钟不存在".into());
+                    }
+                    (
+                        guard.persisted.clone(),
+                        guard.build_snapshot(Local::now()),
+                    )
+                };
+                TimeEngine::persist_state(context.services(), context.plugin_id(), &persisted)?;
+                self.engine.notify_wake();
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
                 Ok(Value::Null)
             }
-            Some("snapshot") => Ok(json!(snapshot(context))),
             Some("save_notification_method") => {
                 let method: NotificationMethod = parse(&request.payload, "method")?;
-                let _guard = self.state_lock.lock().unwrap();
-                let mut state = load(context);
-                state.notification_method = method;
-                save(context, &state)?;
+                let persisted = {
+                    let mut guard = self.engine.inner.lock().unwrap();
+                    guard.persisted.notification_method = method;
+                    guard.persisted.clone()
+                };
+                TimeEngine::persist_state(context.services(), context.plugin_id(), &persisted)?;
                 Ok(json!(method))
             }
             Some("save_notification_duration") => {
@@ -346,7 +193,7 @@ impl TimePlugin {
                     .payload
                     .get("duration_secs")
                     .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
+                    .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| "缺少有效的 duration_secs 字段".to_string())?;
                 if !(MIN_NOTIFICATION_DURATION_SECS..=MAX_NOTIFICATION_DURATION_SECS)
                     .contains(&duration_secs)
@@ -355,10 +202,12 @@ impl TimePlugin {
                         "通知时长需在 {MIN_NOTIFICATION_DURATION_SECS} 到 {MAX_NOTIFICATION_DURATION_SECS} 秒之间"
                     ));
                 }
-                let _guard = self.state_lock.lock().unwrap();
-                let mut state = load(context);
-                state.notification_duration_secs = duration_secs;
-                save(context, &state)?;
+                let persisted = {
+                    let mut guard = self.engine.inner.lock().unwrap();
+                    guard.persisted.notification_duration_secs = duration_secs;
+                    guard.persisted.clone()
+                };
+                TimeEngine::persist_state(context.services(), context.plugin_id(), &persisted)?;
                 Ok(json!(duration_secs))
             }
             Some("set_alarm_clock_flash") => {
@@ -367,27 +216,170 @@ impl TimePlugin {
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .ok_or_else(|| "缺少有效的 enabled 字段".to_string())?;
-                let guard = self.state_lock.lock().unwrap();
-                let mut state = load(context);
-                state.alarm_clock_flash_enabled = enabled;
-                save(context, &state)?;
-                drop(guard);
-                emit_clock_snapshot(context);
+                let (persisted, snap) = {
+                    let mut guard = self.engine.inner.lock().unwrap();
+                    guard.persisted.alarm_clock_flash_enabled = enabled;
+                    (
+                        guard.persisted.clone(),
+                        guard.build_snapshot(Local::now()),
+                    )
+                };
+                TimeEngine::persist_state(context.services(), context.plugin_id(), &persisted)?;
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
                 Ok(json!(enabled))
             }
-            Some("toggle_clock") => toggle_clock(context, &self.state_lock),
-            Some("set_pinned") => set_pinned(context, request, &self.state_lock),
-            Some("get_clock_style") => Ok(json!(load(context).clock_style)),
+            Some("toggle_clock") => {
+                toggle_clock(
+                    context.services(),
+                    context.plugin_id(),
+                    &self.engine,
+                    &self.dispatcher,
+                )?;
+                Ok(json!(self.engine.snapshot()))
+            }
+            Some("set_pinned") => {
+                let enabled = request
+                    .payload
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                apply_pinned(
+                    context.services(),
+                    context.plugin_id(),
+                    &self.engine,
+                    &self.dispatcher,
+                    enabled,
+                )?;
+                Ok(json!(self.engine.snapshot()))
+            }
+            Some("toggle_pinned") => {
+                let next = !self.engine.clock_style().pinned;
+                apply_pinned(
+                    context.services(),
+                    context.plugin_id(),
+                    &self.engine,
+                    &self.dispatcher,
+                    next,
+                )?;
+                Ok(json!(self.engine.snapshot()))
+            }
+            Some("reset_clock_position") => {
+                reset_clock_position(
+                    context.services(),
+                    context.plugin_id(),
+                    &self.engine,
+                    &self.dispatcher,
+                )?;
+                Ok(json!(self.engine.snapshot()))
+            }
+            Some("get_clock_style") => Ok(json!(self.engine.clock_style())),
             Some("save_clock_style") => {
                 let style: ClockStyle = parse(&request.payload, "style")?;
-                save_clock_style(context, style, &self.state_lock)
+                apply_clock_style(
+                    context.services(),
+                    context.plugin_id(),
+                    &self.engine,
+                    &self.dispatcher,
+                    style,
+                )?;
+                Ok(json!(self.engine.snapshot()))
+            }
+            Some("pomo_toggle") => {
+                let snap = self.engine.pomo_toggle();
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
+                Ok(json!(snap))
+            }
+            Some("pomo_reset") => {
+                let snap = self.engine.pomo_reset();
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
+                Ok(json!(snap))
+            }
+            Some("pomo_skip") => {
+                let snap = self.engine.pomo_skip();
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
+                Ok(json!(snap))
+            }
+            Some("timer_start") => {
+                let id = request
+                    .payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let label = request
+                    .payload
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let total_secs = request
+                    .payload
+                    .get("total_secs")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(300);
+                let snap = self.engine.timer_start(
+                    context.services(),
+                    context.plugin_id(),
+                    id,
+                    label,
+                    total_secs,
+                )?;
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
+                Ok(json!(snap))
+            }
+            Some("timer_reset") => {
+                let id = string_field(&request.payload, "id")?;
+                let snap = self
+                    .engine
+                    .timer_reset(context.services(), context.plugin_id(), &id)?;
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
+                Ok(json!(snap))
+            }
+            Some("timer_remove") => {
+                let id = string_field(&request.payload, "id")?;
+                let snap = self
+                    .engine
+                    .timer_remove(context.services(), context.plugin_id(), &id)?;
+                broadcast_snapshot(context.services(), context.plugin_id(), &snap);
+                Ok(json!(snap))
+            }
+            Some("test_notify") => {
+                let (method, duration_secs) = {
+                    let g = self.engine.inner.lock().unwrap();
+                    (
+                        g.persisted.notification_method,
+                        g.persisted.notification_duration_secs,
+                    )
+                };
+                notify_with_settings(
+                    context.services(),
+                    context.plugin_id(),
+                    method,
+                    duration_secs,
+                    &DesktopNotificationOptions::new(
+                        "SideWeave 时钟测试提醒",
+                        "当前通知通道工作正常，闹钟与番茄钟将按此方式提醒。",
+                    )
+                    .with_kind(DesktopNotificationKind::Info),
+                )
+                .map_err(|e| e.message)?;
+                Ok(Value::Null)
             }
             Some("notify") => {
                 let title = string_field(&request.payload, "title")?;
                 let body = string_field(&request.payload, "body")?;
-                notify_time(
+                let (method, duration_secs) = {
+                    let g = self.engine.inner.lock().unwrap();
+                    (
+                        g.persisted.notification_method,
+                        g.persisted.notification_duration_secs,
+                    )
+                };
+                notify_with_settings(
                     context.services(),
                     context.plugin_id(),
+                    method,
+                    duration_secs,
                     &DesktopNotificationOptions::new(title, body)
                         .with_kind(DesktopNotificationKind::Alarm),
                 )
@@ -395,16 +387,13 @@ impl TimePlugin {
                 Ok(Value::Null)
             }
             Some("raise_clock") => {
-                context
-                    .windows()
-                    .focus(CLOCK_WINDOW)
-                    .map_err(|e| e.message)?;
+                self.dispatcher.send(WindowCmd::Focus);
                 Ok(Value::Null)
             }
-            Some("window_position") => Ok(json!(context
-                .windows()
-                .position(CLOCK_WINDOW)
-                .map_err(|e| e.message)?)),
+            Some("window_position") => {
+                let style = self.engine.clock_style();
+                Ok(json!(style.pos_x.zip(style.pos_y)))
+            }
             Some(method) => Err(format!("不支持的时钟方法: {method}")),
             None => Err("缺少插件方法".into()),
         }
@@ -423,7 +412,10 @@ impl Plugin for TimePlugin {
                 Err(message) => error_response(request, message),
             },
             PluginRequestKind::Deactivate | PluginRequestKind::Shutdown => {
-                self.stop_ticker();
+                self.dispatcher.stop();
+                self.engine.stop();
+                #[cfg(windows)]
+                native_clock::detach(CLOCK_WINDOW);
                 success_response(&request, Value::Null)
             }
             PluginRequestKind::Call => match self.call(&request, context) {
@@ -448,79 +440,12 @@ fn error_response(request: PluginRequest, message: String) -> PluginResponse {
     }
 }
 
-fn load(context: &PluginContext) -> TimeState {
-    let mut state = context
-        .storage()
-        .get(context.plugin_id(), STATE_KEY)
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_str::<TimeState>(&value).ok())
-        .unwrap_or_default();
-
-    state.alarms = state.alarms.into_iter().map(normalize_alarm).collect();
-    state.clock_style = normalize_style(state.clock_style);
-    state
-}
-
-fn normalize_style(mut style: ClockStyle) -> ClockStyle {
-    style.background_opacity = if style.background_opacity.is_finite() {
-        style.background_opacity.clamp(0.0, 1.0)
-    } else {
-        0.85
-    };
-    style.content_opacity = if style.content_opacity.is_finite() {
-        style.content_opacity.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    style.scale = if style.scale.is_finite() {
-        style.scale.clamp(0.3, 2.0)
-    } else {
-        1.0
-    };
-    style.color = if style.color.is_empty() {
-        "accent".into()
-    } else {
-        style.color
-    };
-    style.skin = match style.skin.as_str() {
-        "pomodoro" => "pomodoro".into(),
-        _ => "mini".into(),
-    };
-    style.mini_time_format = match style.mini_time_format.as_str() {
-        "hms" => "hms".into(),
-        _ => "hm".into(),
-    };
-    style.mini_layout = match style.mini_layout.as_str() {
-        "vertical" => "vertical".into(),
-        _ => "horizontal".into(),
-    };
-    style.font_weight = match style.font_weight {
-        400 | 500 => style.font_weight,
-        700 => 700,
-        _ => 500,
-    };
-    style.pomo_work_min = style.pomo_work_min.clamp(5, 90);
-    style.pomo_break_min = style.pomo_break_min.clamp(1, 30);
-    style
-}
-
-fn save(context: &PluginContext, state: &TimeState) -> Result<(), String> {
-    let value = serde_json::to_string(state).map_err(|e| e.to_string())?;
-    context
-        .storage()
-        .set(context.plugin_id(), STATE_KEY, &value)
-        .map_err(|e| e.message)
-}
-
 fn parse<T: for<'de> Deserialize<'de>>(payload: &Value, key: &str) -> Result<T, String> {
     payload
         .get(key)
         .cloned()
         .ok_or_else(|| format!("缺少字段: {key}"))
-        .and_then(|value| {
-            serde_json::from_value(value).map_err(|e| format!("字段 {key} 无效: {e}"))
-        })
+        .and_then(|v| serde_json::from_value(v).map_err(|e| format!("字段 {key} 无效: {e}")))
 }
 
 fn string_field(payload: &Value, name: &str) -> Result<String, String> {
@@ -531,176 +456,131 @@ fn string_field(payload: &Value, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("缺少字段: {name}"))
 }
 
-fn validate(input: &AlarmInput) -> Result<(), String> {
-    if input.label.chars().count() > 100 {
-        return Err("标签过长".into());
-    }
-    match &input.rule {
-        AlarmRule::Time {
-            hour,
-            minute,
-            weekdays,
-        } => {
-            if *hour > 23 || *minute > 59 {
-                return Err("时间无效".into());
-            }
-            if weekdays.iter().any(|day| *day > 6) {
-                return Err("重复日期无效".into());
-            }
-        }
-        AlarmRule::Interval {
-            interval_minutes,
-            next_fire_at_secs,
-            message,
-        } => {
-            if !(1..=MAX_ALARM_INTERVAL_MINUTES).contains(interval_minutes) {
-                return Err(format!("间隔需设置为 1 到 {MAX_ALARM_INTERVAL_MINUTES} 分钟"));
-            }
-            if input.enabled && *next_fire_at_secs <= Local::now().timestamp() {
-                return Err("下一次提醒时间必须晚于当前时间".into());
-            }
-            if message.chars().count() > 100 {
-                return Err("提醒内容不能超过 100 个字符".into());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn normalize_alarm(alarm: Alarm) -> Alarm {
-    alarm_from_input(
-        alarm.id,
-        AlarmInput {
-            label: alarm.label,
-            rule: alarm.rule,
-            enabled: alarm.enabled,
-        },
-    )
-}
-
-fn alarm_from_input(id: String, input: AlarmInput) -> Alarm {
-    let rule = normalize_alarm_rule(input.rule);
-    Alarm {
-        id,
-        label: normalize_alarm_label(&input.label),
-        rule,
-        enabled: input.enabled,
-    }
-}
-
-fn normalize_alarm_rule(rule: AlarmRule) -> AlarmRule {
-    match rule {
-        AlarmRule::Time {
-            hour,
-            minute,
-            mut weekdays,
-        } => {
-            weekdays.retain(|day| *day <= 6);
-            AlarmRule::Time {
-                hour: hour.min(23),
-                minute: minute.min(59),
-                weekdays: normalize_weekdays(weekdays),
-            }
-        }
-        AlarmRule::Interval {
-            interval_minutes,
-            next_fire_at_secs,
-            message,
-        } => {
-            let message = message.trim().chars().take(100).collect::<String>();
-            AlarmRule::Interval {
-                interval_minutes: interval_minutes.clamp(1, MAX_ALARM_INTERVAL_MINUTES),
-                next_fire_at_secs,
-                message: if message.is_empty() {
-                    DEFAULT_INTERVAL_MESSAGE.into()
-                } else {
-                    message
-                },
-            }
-        }
-    }
-}
-
-fn normalize_alarm_label(label: &str) -> String {
-    let label = label.trim();
-    if label.is_empty() {
-        "闹钟".into()
-    } else {
-        label.into()
-    }
-}
-
-fn normalize_weekdays(mut days: Vec<u8>) -> Vec<u8> {
-    days.retain(|day| *day <= 6);
-    days.sort_unstable();
-    days.dedup();
-    days
-}
-
-fn snapshot(context: &PluginContext) -> TimeSnapshot {
+fn build_hover_preview(snap: &TimeSnapshot) -> Value {
     let now = Local::now();
-    let state = load(context);
-    make_snapshot(
-        now,
-        state.alarms,
-        state.notification_method,
-        state.notification_duration_secs,
-        state.alarm_clock_flash_enabled,
-    )
-}
+    let now_ts = now.timestamp();
+    let weekday = chinese_weekday(now.weekday().num_days_from_sunday() as u8);
+    let enabled_alarms = snap.alarms.iter().filter(|a| a.enabled).count();
 
-fn make_snapshot(
-    now: DateTime<Local>,
-    alarms: Vec<Alarm>,
-    notification_method: NotificationMethod,
-    notification_duration_secs: u32,
-    alarm_clock_flash_enabled: bool,
-) -> TimeSnapshot {
-    let next = alarms
-        .iter()
-        .filter_map(|alarm| {
-            next_trigger_at(alarm, now).map(|at| (alarm.id.clone(), at.timestamp()))
-        })
-        .min_by_key(|(_, at)| *at)
-        .map(|(alarm_id, at_secs)| NextAlarm { alarm_id, at_secs });
-    TimeSnapshot {
-        now_local: now.to_rfc3339(),
-        hour: now.hour() as u8,
-        minute: now.minute() as u8,
-        second: now.second() as u8,
-        weekday: now.weekday().num_days_from_sunday() as u8,
-        alarms,
-        next,
-        notification_method,
-        notification_duration_secs,
-        alarm_clock_flash_enabled,
+    let (status, status_text, state_text, progress) = if snap.pomodoro.running {
+        let rem = snap.pomodoro.remaining_secs;
+        let phase_lbl = if snap.pomodoro.phase == "work" {
+            "专注"
+        } else {
+            "休息"
+        };
+        let txt = format!("{phase_lbl} {:02}:{:02}", rem / 60, rem % 60);
+        let total = snap.pomodoro.total_secs.max(1);
+        (
+            "busy",
+            txt.clone(),
+            txt,
+            Some(json!({
+                "value": total.saturating_sub(rem),
+                "max": total,
+                "label": format!("番茄钟 · 今日已完成 {} 轮", snap.pomodoro.rounds_today)
+            })),
+        )
+    } else if let Some(timer) = snap.timers.iter().find(|t| t.running) {
+        let rem = timer.remaining_secs;
+        let txt = format!("倒计时 {:02}:{:02}", rem / 60, rem % 60);
+        let total = timer.total_secs.max(1);
+        (
+            "busy",
+            txt.clone(),
+            txt,
+            Some(json!({
+                "value": total.saturating_sub(rem),
+                "max": total,
+                "label": timer.label
+            })),
+        )
+    } else {
+        let clock_str = now.format("%H:%M:%S").to_string();
+        ("online", clock_str.clone(), clock_str, None)
+    };
+
+    let next_metric_value = if let Some(next) = &snap.next {
+        let rem = (next.at_secs - now_ts).max(0);
+        format_remaining_cn(rem)
+    } else {
+        format!("{enabled_alarms} 个启用")
+    };
+    let next_metric_label = if snap.next.is_some() {
+        "下个闹钟"
+    } else {
+        "闹钟状态"
+    };
+
+    let mut actions = vec![json!({
+        "id": "toggle_clock",
+        "label": if snap.clock_style.clock_visible { "隐藏悬浮钟" } else { "显示悬浮钟" },
+        "method": "toggle_clock",
+        "primary": !snap.clock_style.clock_visible && !snap.clock_style.pinned
+    })];
+
+    if snap.clock_style.clock_visible {
+        actions.push(json!({
+            "id": "toggle_pinned",
+            "label": if snap.clock_style.pinned { "取消固定穿透" } else { "固定穿透" },
+            "method": "toggle_pinned",
+            "primary": snap.clock_style.pinned
+        }));
     }
+    if snap.clock_style.skin == "pomodoro" || snap.pomodoro.running {
+        actions.push(json!({
+            "id": "pomo_toggle",
+            "label": if snap.pomodoro.running { "暂停番茄" } else { "开始番茄" },
+            "method": "pomo_toggle"
+        }));
+    }
+
+    let mut payload = json!({
+        "title": "时钟与专注",
+        "status": status,
+        "statusText": status_text,
+        "stateText": state_text,
+        "subtitle": format!("{} · {}", now.format("%Y年%m月%d日"), weekday),
+        "metrics": [
+            { "label": next_metric_label, "value": next_metric_value },
+            { "label": "今日番茄", "value": format!("{} 轮", snap.pomodoro.rounds_today) }
+        ],
+        "actions": actions
+    });
+    if let Some(p) = progress {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("progress".into(), p);
+        }
+    }
+    payload
 }
 
-fn emit_clock_snapshot(context: &PluginContext) {
-    sync_clock_snapshot(context.services(), &snapshot(context));
-}
-
-fn sync_clock_snapshot(services: &dyn HostServices, snapshot: &TimeSnapshot) {
+pub(crate) fn sync_clock_snapshot(services: &dyn HostServices, snap: &TimeSnapshot) {
     #[cfg(windows)]
-    let _ = services;
-    #[cfg(windows)]
-    native_clock::update_snapshot(CLOCK_WINDOW, snapshot);
+    {
+        let _ = services;
+        native_clock::update_snapshot(CLOCK_WINDOW, snap);
+    }
     #[cfg(not(windows))]
-    let _ = services
-        .windows()
-        .emit(CLOCK_WINDOW, "time://clock-snapshot", json!(snapshot));
+    {
+        let _ = services
+            .windows()
+            .emit(CLOCK_WINDOW, "time://clock-snapshot", json!(snap));
+    }
 }
 
 fn sync_clock_style(services: &dyn HostServices, style: &ClockStyle) {
     #[cfg(windows)]
-    let _ = services;
-    #[cfg(windows)]
-    native_clock::update_style(CLOCK_WINDOW, style);
+    {
+        let _ = services;
+        native_clock::update_style(CLOCK_WINDOW, style);
+    }
     #[cfg(not(windows))]
-    let _ = services
-        .windows()
-        .emit(CLOCK_WINDOW, "time://clock-style", json!(style));
+    {
+        let _ = services
+            .windows()
+            .emit(CLOCK_WINDOW, "time://clock-style", json!(style));
+    }
 }
 
 fn sync_clock_visibility(services: &dyn HostServices, visible: bool) {
@@ -713,18 +593,26 @@ fn sync_clock_visibility(services: &dyn HostServices, visible: bool) {
 }
 
 fn sync_clickthrough(services: &dyn HostServices, enabled: bool) {
-    #[cfg(not(windows))]
-    let _ = services
-        .windows()
-        .emit(CLOCK_WINDOW, "time://clickthrough", json!(enabled));
     #[cfg(windows)]
-    let _ = (services, enabled);
+    {
+        let _ = services;
+        native_clock::set_pinned(CLOCK_WINDOW, enabled);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = services
+            .windows()
+            .emit(CLOCK_WINDOW, "time://clickthrough", json!(enabled));
+    }
 }
 
-fn sync_clock_alarm(services: &dyn HostServices, payload: Value, flash_enabled: bool) {
+pub(crate) fn sync_clock_alarm(services: &dyn HostServices, payload: Value, flash_enabled: bool) {
     #[cfg(windows)]
-    if flash_enabled {
-        native_clock::alarm(CLOCK_WINDOW);
+    {
+        if flash_enabled {
+            native_clock::alarm(CLOCK_WINDOW);
+        }
+        let _ = (services, payload);
     }
     #[cfg(not(windows))]
     {
@@ -736,404 +624,323 @@ fn sync_clock_alarm(services: &dyn HostServices, payload: Value, flash_enabled: 
             .windows()
             .emit(CLOCK_WINDOW, "time://alarm", payload);
     }
-    #[cfg(windows)]
-    let _ = (services, payload, flash_enabled);
 }
 
-fn next_trigger_at<T: TimeZone>(alarm: &Alarm, now: DateTime<T>) -> Option<DateTime<T>> {
-    if !alarm.enabled {
-        return None;
-    }
-    match &alarm.rule {
-        AlarmRule::Time {
-            hour,
-            minute,
-            weekdays,
-        } => {
-            let target = NaiveTime::from_hms_opt(*hour as u32, *minute as u32, 0)?;
-            for offset in 0..=7i64 {
-                let date = now.date_naive() + ChronoDuration::days(offset);
-                if !weekdays.is_empty()
-                    && !weekdays.contains(&(date.weekday().num_days_from_sunday() as u8))
-                {
-                    continue;
-                }
-                let naive = date.and_time(target);
-                let Some(at) = now.timezone().from_local_datetime(&naive).earliest() else {
-                    continue;
-                };
-                if at >= now {
-                    return Some(at);
-                }
-            }
-            None
-        }
-        AlarmRule::Interval {
-            next_fire_at_secs,
-            ..
-        } => now.timezone().timestamp_opt(*next_fire_at_secs, 0).single(),
-    }
-}
-
-fn alarm_due_key(alarm: &Alarm, now: DateTime<Local>) -> Option<String> {
-    if !alarm.enabled {
-        return None;
-    }
-    match &alarm.rule {
-        AlarmRule::Time {
-            hour,
-            minute,
-            weekdays,
-        } if *hour as u32 == now.hour()
-            && *minute as u32 == now.minute()
-            && (weekdays.is_empty()
-                || weekdays.contains(&(now.weekday().num_days_from_sunday() as u8))) =>
-        {
-            Some(format!("time|{}", now.format("%Y%m%d-%H%M")))
-        }
-        AlarmRule::Interval {
-            next_fire_at_secs,
-            ..
-        } if *next_fire_at_secs <= now.timestamp() => {
-            Some(format!("interval|{next_fire_at_secs}"))
-        }
-        _ => None,
-    }
-}
-
-fn tick(
-    services: &Arc<dyn HostServices>,
+fn broadcast_snapshot(
+    services: &dyn HostServices,
     plugin_id: &sideweave_plugin_api::PluginId,
-    state_lock: &Arc<Mutex<()>>,
-    alarms: &Arc<Mutex<Vec<Alarm>>>,
-    last_fired: &Arc<Mutex<HashMap<String, String>>>,
+    snap: &TimeSnapshot,
 ) {
-    let now = Local::now();
-    if matches!(now.second(), 0 | 30) {
-        let current_alarms = alarms
-            .lock()
-            .map(|cached| cached.clone())
-            .unwrap_or_default();
-        sync_clock_snapshot(
-            services.as_ref(),
-            &make_snapshot(
-                now,
-                current_alarms,
-                notification_method(services.as_ref(), plugin_id),
-                notification_duration_secs(services.as_ref(), plugin_id),
-                alarm_clock_flash_enabled(services.as_ref(), plugin_id),
-            ),
-        );
-    }
-    let due = {
-        let _guard = state_lock.lock().unwrap();
-        alarms
-            .lock()
-            .map(|cached| {
-                cached
-                    .iter()
-                    .filter_map(|alarm| {
-                        alarm_due_key(alarm, now).map(|key| (alarm.clone(), key))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-    let mut fired_now = false;
-    for (alarm, occurrence_key) in due {
-        if last_fired
-            .lock()
-            .map(|fired| fired.get(&alarm.id) == Some(&occurrence_key))
-            .unwrap_or(true)
-        {
-            continue;
-        }
+    sync_clock_snapshot(services, snap);
+    let _ = services.events().publish(PluginEvent {
+        plugin_id: plugin_id.clone(),
+        topic: "time.state".into(),
+        payload: json!(snap),
+    });
+}
 
-        let Some(alarm) = record_alarm_occurrence(
-            services.as_ref(),
-            plugin_id,
-            state_lock,
-            alarms,
-            &alarm.id,
-            &occurrence_key,
-            now,
-        ) else {
-            continue;
-        };
-        if let Ok(mut fired) = last_fired.lock() {
-            fired.insert(alarm.id.clone(), occurrence_key);
+enum WindowCmd {
+    Create {
+        style: ClockStyle,
+    },
+    ResizeAndClickthrough {
+        width: f64,
+        height: f64,
+        pinned: bool,
+    },
+    SetClickthrough {
+        pinned: bool,
+    },
+    Close,
+    Recreate {
+        style: ClockStyle,
+    },
+    Focus,
+    #[cfg(windows)]
+    MenuAction(clock_menu::ClockMenuAction),
+    PomoToggle,
+    PomoReset,
+    PomoSkip,
+    Shutdown,
+}
+
+/// Serializes all host `services.windows()` mutations and Win32 menu/button callbacks onto a
+/// dedicated worker thread that NEVER holds the host dylib `Invocation::lock`.
+/// This guarantees zero AB-BA or self-deadlocks with Tauri's main UI thread `WindowEvent` callbacks.
+struct WindowDispatcher {
+    tx: Mutex<Option<mpsc::Sender<WindowCmd>>>,
+}
+
+impl WindowDispatcher {
+    fn new() -> Self {
+        Self {
+            tx: Mutex::new(None),
         }
-        fired_now = true;
-        let (title, body) = alarm_notification_content(&alarm, now);
-        let notification = DesktopNotificationOptions::new(title, body)
-            .with_kind(DesktopNotificationKind::Alarm);
-        if let Err(error) = notify_time(services.as_ref(), plugin_id, &notification) {
-            eprintln!(
-                "[time] failed to show alarm notification: {}",
-                error.message
-            );
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        services: Arc<dyn HostServices>,
+        plugin_id: sideweave_plugin_api::PluginId,
+        engine: Arc<TimeEngine>,
+    ) {
+        self.stop();
+        let (tx, rx) = mpsc::channel::<WindowCmd>();
+        if let Ok(mut slot) = self.tx.lock() {
+            *slot = Some(tx);
         }
-        let payload = json!({ "id": alarm.id, "label": alarm.label });
-        let _ = services.events().publish(PluginEvent {
-            plugin_id: plugin_id.clone(),
-            topic: "time.alarm".into(),
-            payload: payload.clone(),
+        let dispatcher = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("time-window-worker".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WindowCmd::Create { style } => {
+                            if create_clock_now(
+                                Arc::clone(&services),
+                                plugin_id.clone(),
+                                Arc::clone(&engine),
+                                Arc::clone(&dispatcher),
+                                &style,
+                            )
+                            .is_ok()
+                            {
+                                let latest_style = engine.clock_style();
+                                let _ = services
+                                    .windows()
+                                    .set_clickthrough(CLOCK_WINDOW, latest_style.pinned);
+                                sync_clock_visibility(services.as_ref(), true);
+                                sync_clock_style(services.as_ref(), &latest_style);
+                                sync_clock_snapshot(services.as_ref(), &engine.snapshot());
+                                sync_clickthrough(services.as_ref(), latest_style.pinned);
+                            }
+                        }
+                        WindowCmd::ResizeAndClickthrough {
+                            width,
+                            height,
+                            pinned,
+                        } => {
+                            let _ = services.windows().set_size(CLOCK_WINDOW, width, height);
+                            // Re-assert click-through after resize so Tauri/Windows never strips WS_EX_TRANSPARENT.
+                            let _ = services.windows().set_clickthrough(CLOCK_WINDOW, pinned);
+                            sync_clickthrough(services.as_ref(), pinned);
+                        }
+                        WindowCmd::SetClickthrough { pinned } => {
+                            let _ = services.windows().set_clickthrough(CLOCK_WINDOW, pinned);
+                            sync_clickthrough(services.as_ref(), pinned);
+                        }
+                        WindowCmd::Close => {
+                            let _ = services.windows().set_clickthrough(CLOCK_WINDOW, false);
+                            sync_clickthrough(services.as_ref(), false);
+                            sync_clock_visibility(services.as_ref(), false);
+                            let _ = services.windows().close(CLOCK_WINDOW);
+                        }
+                        WindowCmd::Recreate { style } => {
+                            let _ = services.windows().close(CLOCK_WINDOW);
+                            if create_clock_now(
+                                Arc::clone(&services),
+                                plugin_id.clone(),
+                                Arc::clone(&engine),
+                                Arc::clone(&dispatcher),
+                                &style,
+                            )
+                            .is_ok()
+                            {
+                                let latest_style = engine.clock_style();
+                                let _ = services
+                                    .windows()
+                                    .set_clickthrough(CLOCK_WINDOW, latest_style.pinned);
+                                sync_clock_visibility(services.as_ref(), true);
+                                sync_clock_style(services.as_ref(), &latest_style);
+                                sync_clock_snapshot(services.as_ref(), &engine.snapshot());
+                                sync_clickthrough(services.as_ref(), latest_style.pinned);
+                            }
+                        }
+                        WindowCmd::Focus => {
+                            let _ = services.windows().focus(CLOCK_WINDOW);
+                        }
+                        #[cfg(windows)]
+                        WindowCmd::MenuAction(action) => {
+                            handle_clock_menu_action(
+                                services.as_ref(),
+                                &plugin_id,
+                                &engine,
+                                &dispatcher,
+                                action,
+                            );
+                        }
+                        WindowCmd::PomoToggle => {
+                            let snap = engine.pomo_toggle();
+                            broadcast_snapshot(services.as_ref(), &plugin_id, &snap);
+                        }
+                        WindowCmd::PomoReset => {
+                            let snap = engine.pomo_reset();
+                            broadcast_snapshot(services.as_ref(), &plugin_id, &snap);
+                        }
+                        WindowCmd::PomoSkip => {
+                            let snap = engine.pomo_skip();
+                            broadcast_snapshot(services.as_ref(), &plugin_id, &snap);
+                        }
+                        WindowCmd::Shutdown => break,
+                    }
+                }
+            });
+    }
+
+    fn send(&self, cmd: WindowCmd) {
+        if let Ok(guard) = self.tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(cmd);
+            }
+        }
+    }
+
+    fn stop(&self) {
+        if let Ok(mut slot) = self.tx.lock() {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(WindowCmd::Shutdown);
+            }
+        }
+    }
+}
+
+fn apply_clock_style(
+    services: &dyn HostServices,
+    plugin_id: &sideweave_plugin_api::PluginId,
+    engine: &TimeEngine,
+    dispatcher: &WindowDispatcher,
+    style: ClockStyle,
+) -> Result<(), String> {
+    let (final_style, snap) = engine.update_clock_style(services, plugin_id, style)?;
+    let (width, height) = clock_size(&final_style);
+    sync_clock_style(services, &final_style);
+    if final_style.clock_visible {
+        dispatcher.send(WindowCmd::ResizeAndClickthrough {
+            width,
+            height,
+            pinned: final_style.pinned,
         });
-        sync_clock_alarm(
-            services.as_ref(),
-            payload,
-            alarm_clock_flash_enabled(services.as_ref(), plugin_id),
-        );
     }
-    if fired_now {
-        let current_alarms = alarms
-            .lock()
-            .map(|cached| cached.clone())
-            .unwrap_or_default();
-        sync_clock_snapshot(
-            services.as_ref(),
-            &make_snapshot(
-                now,
-                current_alarms,
-                notification_method(services.as_ref(), plugin_id),
-                notification_duration_secs(services.as_ref(), plugin_id),
-                alarm_clock_flash_enabled(services.as_ref(), plugin_id),
-            ),
-        );
-    }
-}
-
-fn record_alarm_occurrence(
-    services: &dyn HostServices,
-    plugin_id: &sideweave_plugin_api::PluginId,
-    state_lock: &Mutex<()>,
-    alarms: &Mutex<Vec<Alarm>>,
-    alarm_id: &str,
-    occurrence_key: &str,
-    now: DateTime<Local>,
-) -> Option<Alarm> {
-    let _guard = state_lock.lock().ok()?;
-    let value = services
-        .storage()
-        .get(plugin_id, STATE_KEY)
-        .ok()
-        .flatten()?;
-    let mut state = serde_json::from_str::<TimeState>(&value).ok()?;
-    let alarm = state
-        .alarms
-        .iter_mut()
-        .find(|alarm| alarm.id == alarm_id)?;
-    *alarm = normalize_alarm(alarm.clone());
-    if alarm_due_key(alarm, now).as_deref() != Some(occurrence_key) {
-        return None;
-    }
-
-    match &mut alarm.rule {
-        AlarmRule::Time { weekdays, .. } if weekdays.is_empty() => alarm.enabled = false,
-        AlarmRule::Interval {
-            interval_minutes,
-            next_fire_at_secs,
-            ..
-        } => {
-            let interval_secs = i64::from((*interval_minutes).max(1)) * 60;
-            let elapsed = now.timestamp().saturating_sub(*next_fire_at_secs);
-            let steps = elapsed.div_euclid(interval_secs).saturating_add(1);
-            *next_fire_at_secs =
-                (*next_fire_at_secs).saturating_add(steps.saturating_mul(interval_secs));
-        }
-        _ => {}
-    }
-
-    let result = alarm.clone();
-    if let Ok(serialized) = serde_json::to_string(&state) {
-        if let Err(error) = services.storage().set(plugin_id, STATE_KEY, &serialized) {
-            eprintln!("[time] failed to save next alarm occurrence: {}", error.message);
-        }
-    }
-    if let Ok(mut cached) = alarms.lock() {
-        *cached = state.alarms;
-    }
-    Some(result)
-}
-
-fn notification_method(
-    services: &dyn HostServices,
-    plugin_id: &sideweave_plugin_api::PluginId,
-) -> NotificationMethod {
-    services
-        .storage()
-        .get(plugin_id, STATE_KEY)
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_str::<TimeState>(&value).ok())
-        .map(|state| state.notification_method)
-        .unwrap_or_default()
-}
-
-fn notification_duration_secs(
-    services: &dyn HostServices,
-    plugin_id: &sideweave_plugin_api::PluginId,
-) -> u32 {
-    services
-        .storage()
-        .get(plugin_id, STATE_KEY)
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_str::<TimeState>(&value).ok())
-        .map(|state| {
-            state
-                .notification_duration_secs
-                .clamp(MIN_NOTIFICATION_DURATION_SECS, MAX_NOTIFICATION_DURATION_SECS)
-        })
-        .unwrap_or(DEFAULT_NOTIFICATION_DURATION_SECS)
-}
-
-fn alarm_clock_flash_enabled(
-    services: &dyn HostServices,
-    plugin_id: &sideweave_plugin_api::PluginId,
-) -> bool {
-    services
-        .storage()
-        .get(plugin_id, STATE_KEY)
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_str::<TimeState>(&value).ok())
-        .map(|state| state.alarm_clock_flash_enabled)
-        .unwrap_or(true)
-}
-
-fn notify_time(
-    services: &dyn HostServices,
-    plugin_id: &sideweave_plugin_api::PluginId,
-    notification: &DesktopNotificationOptions,
-) -> Result<(), sideweave_plugin_sdk::HostError> {
-    let duration_ms = u64::from(notification_duration_secs(services, plugin_id)) * 1_000;
-    let notification = notification.clone().with_duration_ms(duration_ms);
-    match notification_method(services, plugin_id) {
-        NotificationMethod::Native => services
-            .notification()
-            .notify(&notification.title, &notification.body),
-        NotificationMethod::Desktop => services
-            .notification()
-            .show_desktop_for_plugin(plugin_id, &notification),
-        NotificationMethod::Sidebar => services
-            .notification()
-            .show_sidebar_for_plugin(plugin_id, &notification),
-    }
-}
-
-fn alarm_notification_content(alarm: &Alarm, now: DateTime<Local>) -> (String, String) {
-    match &alarm.rule {
-        AlarmRule::Interval { message, .. } => (
-            alarm.label.clone(),
-            message.replace("{time}", &now.format("%H:%M").to_string()),
-        ),
-        AlarmRule::Time { hour, minute, .. } => {
-            let time = format!("{hour:02}:{minute:02}");
-            let label = alarm.label.trim();
-            let body = if label.is_empty() || label == "闹钟" {
-                format!("{time} 的闹钟时间到了。")
-            } else {
-                format!("{label}（{time}）时间到了。")
-            };
-            ("闹钟提醒".into(), body)
-        }
-    }
-}
-
-fn toggle_clock(context: &PluginContext, state_lock: &Arc<Mutex<()>>) -> Result<Value, String> {
-    let (visible, style) = {
-        let _guard = state_lock.lock().unwrap();
-        let mut state = load(context);
-        state.clock_style.clock_visible = !state.clock_style.clock_visible;
-        let visible = state.clock_style.clock_visible;
-        if !visible {
-            state.clock_style.pinned = false;
-        }
-        save(context, &state)?;
-        (visible, state.clock_style)
-    };
-    if visible {
-        create_clock(context, &style, state_lock)?;
-        let _ = context
-            .windows()
-            .set_clickthrough(CLOCK_WINDOW, style.pinned);
-        sync_clock_visibility(context.services(), true);
-        sync_clock_style(context.services(), &style);
-        emit_clock_snapshot(context);
-        sync_clickthrough(context.services(), style.pinned);
-    } else {
-        let _ = context.windows().set_clickthrough(CLOCK_WINDOW, false);
-        sync_clock_visibility(context.services(), false);
-        sync_clickthrough(context.services(), false);
-        context
-            .windows()
-            .close(CLOCK_WINDOW)
-            .map_err(|e| e.message)?;
-    }
-    Ok(Value::Null)
-}
-
-fn set_pinned(
-    context: &PluginContext,
-    request: &PluginRequest,
-    state_lock: &Arc<Mutex<()>>,
-) -> Result<Value, String> {
-    let enabled = request
-        .payload
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let style = {
-        let _guard = state_lock.lock().unwrap();
-        let mut state = load(context);
-        state.clock_style.pinned = enabled;
-        save(context, &state)?;
-        state.clock_style
-    };
-    context
-        .windows()
-        .set_clickthrough(CLOCK_WINDOW, enabled)
-        .map_err(|e| e.message)?;
-    sync_clickthrough(context.services(), enabled);
-    sync_clock_style(context.services(), &style);
-    publish_clock_style(context, &style);
-    Ok(Value::Null)
-}
-
-fn restore_clock(context: &PluginContext, state_lock: &Arc<Mutex<()>>) -> Result<(), String> {
-    let style = {
-        let _guard = state_lock.lock().unwrap();
-        load(context).clock_style
-    };
-    if style.clock_visible {
-        create_clock(context, &style, state_lock)?;
-        let _ = context
-            .windows()
-            .set_clickthrough(CLOCK_WINDOW, style.pinned);
-        sync_clock_visibility(context.services(), true);
-        sync_clock_style(context.services(), &style);
-        emit_clock_snapshot(context);
-        sync_clickthrough(context.services(), style.pinned);
-    }
+    broadcast_snapshot(services, plugin_id, &snap);
+    let _ = services.events().publish(PluginEvent {
+        plugin_id: plugin_id.clone(),
+        topic: "time.clock_style".into(),
+        payload: json!(final_style),
+    });
     Ok(())
 }
 
-fn create_clock(
-    context: &PluginContext,
+fn apply_pinned(
+    services: &dyn HostServices,
+    plugin_id: &sideweave_plugin_api::PluginId,
+    engine: &TimeEngine,
+    dispatcher: &WindowDispatcher,
+    enabled: bool,
+) -> Result<(), String> {
+    let (style, persisted, snap) = {
+        let mut guard = engine.inner.lock().unwrap();
+        guard.persisted.clock_style.pinned = enabled;
+        (
+            guard.persisted.clock_style.clone(),
+            guard.persisted.clone(),
+            guard.build_snapshot(Local::now()),
+        )
+    };
+    TimeEngine::persist_state(services, plugin_id, &persisted)?;
+    if style.clock_visible {
+        sync_clickthrough(services, enabled);
+        sync_clock_style(services, &style);
+        dispatcher.send(WindowCmd::SetClickthrough { pinned: enabled });
+    }
+    broadcast_snapshot(services, plugin_id, &snap);
+    let _ = services.events().publish(PluginEvent {
+        plugin_id: plugin_id.clone(),
+        topic: "time.clock_style".into(),
+        payload: json!(style),
+    });
+    Ok(())
+}
+
+fn toggle_clock(
+    services: &dyn HostServices,
+    plugin_id: &sideweave_plugin_api::PluginId,
+    engine: &TimeEngine,
+    dispatcher: &WindowDispatcher,
+) -> Result<(), String> {
+    let (visible, style, persisted, snap) = {
+        let mut guard = engine.inner.lock().unwrap();
+        guard.persisted.clock_style.clock_visible = !guard.persisted.clock_style.clock_visible;
+        let vis = guard.persisted.clock_style.clock_visible;
+        if !vis {
+            guard.persisted.clock_style.pinned = false;
+        }
+        (
+            vis,
+            guard.persisted.clock_style.clone(),
+            guard.persisted.clone(),
+            guard.build_snapshot(Local::now()),
+        )
+    };
+    TimeEngine::persist_state(services, plugin_id, &persisted)?;
+    if visible {
+        dispatcher.send(WindowCmd::Create {
+            style: style.clone(),
+        });
+    } else {
+        sync_clickthrough(services, false);
+        sync_clock_visibility(services, false);
+        dispatcher.send(WindowCmd::Close);
+    }
+    broadcast_snapshot(services, plugin_id, &snap);
+    let _ = services.events().publish(PluginEvent {
+        plugin_id: plugin_id.clone(),
+        topic: "time.clock_style".into(),
+        payload: json!(style),
+    });
+    Ok(())
+}
+
+fn reset_clock_position(
+    services: &dyn HostServices,
+    plugin_id: &sideweave_plugin_api::PluginId,
+    engine: &TimeEngine,
+    dispatcher: &WindowDispatcher,
+) -> Result<(), String> {
+    let (style, persisted, snap) = {
+        let mut guard = engine.inner.lock().unwrap();
+        guard.persisted.clock_style.pos_x = None;
+        guard.persisted.clock_style.pos_y = None;
+        guard.dirty_pos_deadline = None;
+        (
+            guard.persisted.clock_style.clone(),
+            guard.persisted.clone(),
+            guard.build_snapshot(Local::now()),
+        )
+    };
+    TimeEngine::persist_state(services, plugin_id, &persisted)?;
+    if style.clock_visible {
+        dispatcher.send(WindowCmd::Recreate { style });
+    }
+    broadcast_snapshot(services, plugin_id, &snap);
+    Ok(())
+}
+
+fn create_clock_now(
+    services: Arc<dyn HostServices>,
+    plugin_id: sideweave_plugin_api::PluginId,
+    engine: Arc<TimeEngine>,
+    dispatcher: Arc<WindowDispatcher>,
     style: &ClockStyle,
-    state_lock: &Arc<Mutex<()>>,
 ) -> Result<(), String> {
     let (width, height) = clock_size(style);
-    let initial_snapshot = snapshot(context);
+    let initial_snapshot = engine.snapshot();
     let handler = ClockWindowHandler {
-        services: context.services_arc(),
-        plugin_id: context.plugin_id().clone(),
-        state_lock: Arc::clone(state_lock),
-        style: style.clone(),
-        initial_snapshot: initial_snapshot.clone(),
+        services: Arc::clone(&services),
+        plugin_id,
+        engine,
+        dispatcher,
     };
-    context
+    services
         .windows()
         .create(
             WindowSpec {
@@ -1164,7 +971,7 @@ fn clock_window_url_with_snapshot(style: &ClockStyle, snapshot: Option<&TimeSnap
     #[cfg(windows)]
     {
         let _ = (style, snapshot);
-        return "agile-native://localhost/time/clock".into();
+        "agile-native://localhost/time/clock".into()
     }
     #[cfg(not(windows))]
     {
@@ -1191,62 +998,11 @@ fn clock_window_url_with_snapshot(style: &ClockStyle, snapshot: Option<&TimeSnap
     }
 }
 
-fn save_clock_style(
-    context: &PluginContext,
-    mut style: ClockStyle,
-    state_lock: &Arc<Mutex<()>>,
-) -> Result<Value, String> {
-    let style = {
-        let _guard = state_lock.lock().unwrap();
-        let old = load(context).clock_style;
-        style = normalize_style(style);
-        style.pos_x = old.pos_x;
-        style.pos_y = old.pos_y;
-        style.clock_visible = old.clock_visible;
-        style.pinned = old.pinned;
-        let mut state = load(context);
-        state.clock_style = style.clone();
-        save(context, &state)?;
-        style
-    };
-    sync_clock_style(context.services(), &style);
-    publish_clock_style(context, &style);
-    let (width, height) = clock_size(&style);
-    let _ = context.windows().set_size(CLOCK_WINDOW, width, height);
-    Ok(Value::Null)
-}
-
-fn publish_clock_style(context: &PluginContext, style: &ClockStyle) {
-    let _ = context.events().publish(PluginEvent {
-        plugin_id: context.plugin_id().clone(),
-        topic: "time.clock_style".into(),
-        payload: json!(style),
-    });
-}
-
-fn clock_size(style: &ClockStyle) -> (f64, f64) {
-    let scale = style.scale.clamp(0.3, 2.0);
-    if style.skin == "mini" {
-        let (width, height) = match (style.mini_layout.as_str(), style.mini_time_format.as_str()) {
-            ("vertical", "hms") => (100.0, 188.0),
-            ("vertical", _) => (100.0, 122.0),
-            (_, "hms") => (264.0, 72.0),
-            _ => (200.0, 72.0),
-        };
-        return (width * scale, height * scale);
-    }
-    if style.skin == "pomodoro" {
-        return ((340.0 * scale).max(180.0), (150.0 * scale).max(100.0));
-    }
-    (340.0 * scale, 150.0 * scale)
-}
-
 struct ClockWindowHandler {
     services: Arc<dyn HostServices>,
     plugin_id: sideweave_plugin_api::PluginId,
-    state_lock: Arc<Mutex<()>>,
-    style: ClockStyle,
-    initial_snapshot: TimeSnapshot,
+    engine: Arc<TimeEngine>,
+    dispatcher: Arc<WindowDispatcher>,
 }
 
 impl WindowEventHandler for ClockWindowHandler {
@@ -1255,80 +1011,127 @@ impl WindowEventHandler for ClockWindowHandler {
             WindowEvent::NativeHandleAvailable { handle } => {
                 #[cfg(windows)]
                 {
-                    let pomo_services = Arc::clone(&self.services);
-                    let pomo_plugin_id = self.plugin_id.clone();
+                    let d_menu = Arc::clone(&self.dispatcher);
+                    let d_toggle = Arc::clone(&self.dispatcher);
+                    let d_reset = Arc::clone(&self.dispatcher);
+                    let d_skip = Arc::clone(&self.dispatcher);
+
                     let callbacks = native_clock::NativeClockCallbacks {
-                        pomo_finished: Arc::new(move |phase| {
-                            let message = if phase == "work" {
-                                "\u{4e13}\u{6ce8}\u{65f6}\u{95f4}\u{7ed3}\u{675f}\u{ff0c}\u{5f00}\u{59cb}\u{4f11}\u{606f}\u{5427}\u{3002}"
-                            } else {
-                                "\u{4f11}\u{606f}\u{65f6}\u{95f4}\u{7ed3}\u{675f}\u{ff0c}\u{5f00}\u{59cb}\u{4e0b}\u{4e00}\u{8f6e}\u{4e13}\u{6ce8}\u{5427}\u{3002}"
-                            };
-                            let _ = notify_time(
-                                pomo_services.as_ref(),
-                                &pomo_plugin_id,
-                                &DesktopNotificationOptions::new(
-                                    "\u{756a}\u{8304}\u{949f}",
-                                    message,
-                                )
-                                .with_kind(DesktopNotificationKind::Alarm),
-                            );
+                        on_menu_action: Arc::new(move |action| {
+                            d_menu.send(WindowCmd::MenuAction(action));
+                        }),
+                        on_pomo_toggle: Arc::new(move || {
+                            d_toggle.send(WindowCmd::PomoToggle);
+                        }),
+                        on_pomo_reset: Arc::new(move || {
+                            d_reset.send(WindowCmd::PomoReset);
+                        }),
+                        on_pomo_skip: Arc::new(move || {
+                            d_skip.send(WindowCmd::PomoSkip);
                         }),
                     };
+                    let latest_style = self.engine.clock_style();
+                    let latest_snapshot = self.engine.snapshot();
                     let _ = native_clock::attach(
                         CLOCK_WINDOW,
                         handle,
-                        &self.style,
-                        &self.initial_snapshot,
+                        &latest_style,
+                        &latest_snapshot,
                         callbacks,
                     );
                 }
-                return;
             }
             WindowEvent::VisibilityChanged { visible } => {
                 #[cfg(windows)]
                 native_clock::set_visible(CLOCK_WINDOW, visible);
-                return;
             }
-            _ => {}
-        }
-        let _guard = self.state_lock.lock().unwrap();
-        let Some(value) = self
-            .services
-            .storage()
-            .get(&self.plugin_id, STATE_KEY)
-            .ok()
-            .flatten()
-        else {
-            return;
-        };
-        let Ok(mut state) = serde_json::from_str::<TimeState>(&value) else {
-            return;
-        };
-        match event {
             WindowEvent::Moved { x, y } => {
-                state.clock_style.pos_x = Some(x);
-                state.clock_style.pos_y = Some(y);
+                // Debounced in-memory position update (zero per-pixel disk writes).
+                self.engine.schedule_position_save(x, y);
             }
             WindowEvent::Closed => {
-                state.clock_style.clock_visible = false;
+                self.engine
+                    .mark_clock_closed(self.services.as_ref(), &self.plugin_id);
             }
-            WindowEvent::Resized { .. }
-            | WindowEvent::NativeHandleAvailable { .. }
-            | WindowEvent::VisibilityChanged { .. } => return,
+            WindowEvent::Resized { .. } => {}
         }
-        if let Ok(serialized) = serde_json::to_string(&state) {
-            let _ = self
-                .services
-                .storage()
-                .set(&self.plugin_id, STATE_KEY, &serialized);
+    }
+}
+
+#[cfg(windows)]
+fn handle_clock_menu_action(
+    services: &dyn HostServices,
+    plugin_id: &sideweave_plugin_api::PluginId,
+    engine: &TimeEngine,
+    dispatcher: &WindowDispatcher,
+    action: clock_menu::ClockMenuAction,
+) {
+    use clock_menu::ClockMenuAction;
+    match action {
+        ClockMenuAction::SetSkin(skin) => {
+            let mut style = engine.clock_style();
+            style.skin = skin.into();
+            let _ = apply_clock_style(services, plugin_id, engine, dispatcher, style);
+        }
+        ClockMenuAction::ToggleSeconds => {
+            let mut style = engine.clock_style();
+            style.mini_time_format = if style.mini_time_format == "hms" {
+                "hm".into()
+            } else {
+                "hms".into()
+            };
+            let _ = apply_clock_style(services, plugin_id, engine, dispatcher, style);
+        }
+        ClockMenuAction::ToggleVertical => {
+            let mut style = engine.clock_style();
+            style.mini_layout = if style.mini_layout == "vertical" {
+                "horizontal".into()
+            } else {
+                "vertical".into()
+            };
+            let _ = apply_clock_style(services, plugin_id, engine, dispatcher, style);
+        }
+        ClockMenuAction::PomoToggle => {
+            let snap = engine.pomo_toggle();
+            broadcast_snapshot(services, plugin_id, &snap);
+        }
+        ClockMenuAction::PomoReset => {
+            let snap = engine.pomo_reset();
+            broadcast_snapshot(services, plugin_id, &snap);
+        }
+        ClockMenuAction::PomoSkip => {
+            let snap = engine.pomo_skip();
+            broadcast_snapshot(services, plugin_id, &snap);
+        }
+        ClockMenuAction::SetScale(scale) => {
+            let mut style = engine.clock_style();
+            style.scale = scale;
+            let _ = apply_clock_style(services, plugin_id, engine, dispatcher, style);
+        }
+        ClockMenuAction::PinClickthrough => {
+            let _ = apply_pinned(services, plugin_id, engine, dispatcher, true);
+        }
+        ClockMenuAction::ResetPosition => {
+            let _ = reset_clock_position(services, plugin_id, engine, dispatcher);
+        }
+        ClockMenuAction::HideClock => {
+            let _ = toggle_clock(services, plugin_id, engine, dispatcher);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clock_window_url, normalize_style, ClockStyle};
+    use super::{
+        build_hover_preview, clock_window_url,
+        model::{
+            chinese_weekday, clock_size, format_remaining_cn, normalize_style, CountdownTimer,
+            TimeState,
+        },
+        scheduler::{PomodoroRuntime, RuntimeState},
+        ClockStyle,
+    };
+    use chrono::Local;
 
     #[test]
     fn default_clock_style_has_renderable_values() {
@@ -1338,13 +1141,14 @@ mod tests {
         assert_eq!(style.pomo_work_min, 25);
         assert_eq!(style.pomo_break_min, 5);
         assert_eq!(style.font_weight, 500);
+        assert_eq!(style.theme_mode, "auto");
     }
 
     #[test]
     fn invalid_style_values_are_normalized() {
         let style = normalize_style(ClockStyle {
             background_opacity: 0.0,
-            content_opacity: 1.0,
+            content_opacity: 0.0,
             scale: 0.0,
             color: String::new(),
             pos_x: None,
@@ -1357,46 +1161,77 @@ mod tests {
             pomo_work_min: 0,
             pomo_break_min: 0,
             pinned: true,
+            theme_mode: "bogus".into(),
         });
         assert_eq!(style.skin, "mini");
         assert_eq!(style.mini_time_format, "hm");
         assert_eq!(style.mini_layout, "horizontal");
-        assert_eq!(style.scale, 0.3);
+        assert_eq!(style.scale, 0.4);
         assert_eq!(style.background_opacity, 0.0);
+        assert_eq!(style.content_opacity, 0.1);
         assert_eq!(style.font_weight, 500);
+        assert_eq!(style.theme_mode, "auto");
         assert!(style.clock_visible);
         assert!(style.pinned);
     }
 
     #[test]
-    fn current_saved_style_uses_expected_values() {
-        let style: ClockStyle = serde_json::from_str(
-            r#"{"background_opacity":0.85,"content_opacity":1.0,"scale":1.0,"color":"accent","skin":"mini","mini_time_format":"hm","mini_layout":"horizontal","font_weight":500,"pomo_work_min":25,"pomo_break_min":5,"pinned":false}"#,
-        )
-        .unwrap();
-        assert_eq!(style.font_weight, 500);
-        assert_eq!(style.background_opacity, 0.85);
+    fn card_skin_has_valid_size() {
+        let style = ClockStyle {
+            skin: "card".into(),
+            mini_time_format: "hms".into(),
+            ..ClockStyle::default()
+        };
+        let (w, h) = clock_size(&style);
+        assert!(w >= 200.0 && h >= 86.0);
     }
 
     #[test]
-    fn clock_window_url_embeds_the_saved_skin() {
-        let style = ClockStyle {
-            skin: "mini".into(),
-            mini_time_format: "hms".into(),
-            mini_layout: "vertical".into(),
-            ..ClockStyle::default()
-        };
-
+    fn clock_window_url_is_native_on_windows() {
+        let style = ClockStyle::default();
         let url = clock_window_url(&style);
-
         #[cfg(windows)]
         assert_eq!(url, "agile-native://localhost/time/clock");
         #[cfg(not(windows))]
-        {
-            assert!(url.starts_with("ui/clock.html?style="));
-            assert!(url.contains("%22skin%22%3A%22mini%22"));
-            assert!(url.contains("%22mini_time_format%22%3A%22hms%22"));
-            assert!(url.contains("%22mini_layout%22%3A%22vertical%22"));
-        }
+        assert!(url.starts_with("ui/clock.html?style="));
+    }
+
+    #[test]
+    fn pomodoro_and_timer_wall_clock_remaining_is_accurate() {
+        let mut pomo = PomodoroRuntime::new(25);
+        pomo.running = true;
+        pomo.target_end_unix = Some(1_000 + 120);
+        assert_eq!(pomo.effective_remaining(1_030), 90);
+        assert_eq!(pomo.effective_remaining(1_200), 0);
+
+        let timer = CountdownTimer {
+            id: "t1".into(),
+            label: "泡茶".into(),
+            total_secs: 180,
+            remaining_secs: 180,
+            running: true,
+            target_end_unix: Some(2_000 + 180),
+        };
+        assert_eq!(timer.effective_remaining(2_050), 130);
+        assert_eq!(chinese_weekday(0), "星期日");
+        assert_eq!(format_remaining_cn(3_665), "1小时 1分");
+    }
+
+    #[test]
+    fn hover_preview_exposes_primary_unpin_action_when_pinned() {
+        let mut state = TimeState::default();
+        state.clock_style.clock_visible = true;
+        state.clock_style.pinned = true;
+        let mut rt = RuntimeState::from_persisted(state);
+        rt.pomodoro.running = true;
+        rt.pomodoro.target_end_unix = Some(Local::now().timestamp() + 600);
+        let snap = rt.build_snapshot(Local::now());
+        let preview = build_hover_preview(&snap);
+        assert_eq!(preview["status"], "busy");
+        assert!(preview["progress"].is_object());
+        let actions = preview["actions"].as_array().expect("actions array");
+        assert!(actions
+            .iter()
+            .any(|a| a["id"] == "toggle_pinned" && a["label"] == "取消固定穿透" && a["primary"] == true));
     }
 }

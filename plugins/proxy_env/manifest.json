@@ -1,0 +1,34 @@
+{
+  "manifestVersion": 1,
+  "apiVersion": 1,
+  "id": "proxy_env",
+  "name": "全局代理环境",
+  "icon": "ui/icon.svg",
+  "version": "1.0.0",
+  "description": "一键管理 Windows 全局 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY 环境变量，支持预设切换、系统代理导入与连通性测试",
+  "author": "SideWeave",
+  "type": "native",
+  "publisher": "sideweave",
+  "key_id": "main-2026-rotation-1",
+  "requires_trust": true,
+  "runtime": "dynamic_library",
+  "backend": "plugin.dll",
+  "autoStart": false,
+  "capabilities": [
+    "storage",
+    "clipboard",
+    "network.connect"
+  ],
+  "ui": {
+    "entry": "ui/index.html",
+    "kind": "vue",
+    "assetRoot": "ui",
+    "initialWidth": 760,
+    "initialHeight": 740
+  },
+  "hoverPreview": {
+    "width": 312,
+    "height": 260,
+    "dataMethod": "get_preview"
+  }
+}
